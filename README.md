@@ -1,0 +1,2 @@
+# WS2811-ATTINY13A-PU-rainbow-color-controller
+Bu projenin amacı 8 bacaklı mikrodenetleyici ile WS2811 kontrol etmek ve renkli komutları nasıl daha düşük birimlerde yazacağımızı görmek
