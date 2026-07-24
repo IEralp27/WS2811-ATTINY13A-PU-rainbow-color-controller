@@ -1,5 +1,6 @@
 #include <EEPROM.h>
 #include <util/delay.h>
+#include <avr/pgmspace.h>
 
 // ---------------- AYARLAR ----------------
 #define LED_PIN     1      
@@ -8,19 +9,34 @@
 #define NUM_LEDS    30     
 
 uint8_t aktifMod = 0;
-const uint8_t MOD_SAYISI = 8; // 3 Animasyon + 5 Sabit (Kapalı dahil)
+const uint8_t MOD_SAYISI = 9; 
 bool kesintiKaydedildi = false;
 uint8_t animStep = 0;
 
-// Renkli Nefes Sayacı
+// Zaman Takibi (animasyon için)
+
+// Elektrik kesinti SÜRESİNE göre 3 farklı davranış
+const uint16_t MIN_GERCEK_KESINTI = 150;  // ms - bunun altı gürültü/kıvılcım sayılır, yok sayılır
+const uint16_t RESET_ESIK_ALT     = 1750; // ms - bu ve üstü RESET tetikler
+const uint16_t RESET_ESIK_UST     = 2555; // ms - bu ve üstü HİÇBİR ŞEY YAPMA (mevcut modu koru)
+
+
+
 uint8_t nefesHue = 0;
 uint8_t nefesHueSayac = 0;
 
-// Hızlı Reset Sayacı (millis() KULLANMADAN)
-uint8_t hizliSayac = 0;
-uint8_t acikKalmaSayaci = 0; 
+const uint8_t nefesPalet[8][3] PROGMEM = {
+    {255,   0,   0}, 
+    {  0, 255, 128}, 
+    {255, 100,   0}, 
+    {255,  20, 147}, 
+    {160,  32, 240}, 
+    { 25,  25, 112}, 
+    {  0, 128, 128}, 
+    { 30, 144, 255}  
+};
 
-// ---------------- CLAUDE'UN SAF ASSEMBLY SÜRÜCÜSÜ ----------------
+// ---------------- ASSEMBLY SURUCUSU ----------------
 static inline void sendByte(uint8_t byte) {
     asm volatile(
         "sbi  %[port], %[bit]  \n\t" "sbrs %[val], 7        \n\t" "cbi  %[port], %[bit]  \n\t" "nop \n\t nop \n\t" "cbi  %[port], %[bit]  \n\t" "nop \n\t nop \n\t nop \n\t nop \n\t"
@@ -57,75 +73,80 @@ void setup() {
 }
 
 void loop() {
-    // ---------------- AKILLI ELEKTRİK & RESET YÖNETİMİ ----------------
     bool elektrikVar = !(PINB & (1 << OPTO_PIN));
 
     if (!elektrikVar && !kesintiKaydedildi) {
-        acikKalmaSayaci = 0; // Kapanınca sayacı sıfırla
-        hizliSayac++;        // Kapanma sayısını 1 artır
-
-        if (hizliSayac >= 3) {
-            aktifMod = 0;    // 3 Kere hızlı kapandıysa RESETLE (Mod 0'a dön)
-            hizliSayac = 0;
-        } else {
-            aktifMod++;      // Normal kapanışta bir sonraki moda geç
-            if (aktifMod >= MOD_SAYISI) aktifMod = 0;
-        }
-
-        EEPROM.write(0, aktifMod);
         kesintiKaydedildi = true;
 
-        PORTB |= (1 << IND_PIN);
-        _delay_ms(100);
-        PORTB &= ~(1 << IND_PIN);
+        PORTB |= (1 << IND_PIN); // Kesinti başlar başlamaz LED yanar
 
+        // Elektrik ne kadar süre kapalı kalacak, ölçüyoruz (power geri gelene kadar bekliyoruz)
+        uint16_t offSuresiMs = 0;
         while (PINB & (1 << OPTO_PIN)) {
-            // Elektrik gelene kadar çipi uykuda beklet
+            _delay_ms(50);
+            offSuresiMs += 50;
+
+            if (offSuresiMs >= RESET_ESIK_ALT) {
+                PORTB &= ~(1 << IND_PIN); // Reset bölgesine girildi - LED söner, bir daha yanmaz
+            }
+
+            if (offSuresiMs > 10000) break; // güvenlik: 10sn'den uzunsa gerçek uzun kesinti, çık
+        }
+
+        PORTB &= ~(1 << IND_PIN); // güvenlik: her ihtimalde LED kapalı kalsın
+
+        if (offSuresiMs < MIN_GERCEK_KESINTI) {
+            // Gürültü/kıvılcım - hiçbir şey yapma
+        }
+        else if (offSuresiMs < RESET_ESIK_ALT) {
+            // NORMAL: bir sonraki moda geç
+            aktifMod++;
+            if (aktifMod >= MOD_SAYISI) aktifMod = 0;
+            EEPROM.write(0, aktifMod);
+        }
+        else if (offSuresiMs < RESET_ESIK_UST) {
+            // RESET: mod 0'a dön
+            aktifMod = 0;
+            EEPROM.write(0, aktifMod);
+        }
+        else {
+            // HİÇBİR ŞEY YAPMA: mevcut mod korunur (zaten EEPROM'da kayıtlı)
         }
     }
 
     if (elektrikVar) {
         kesintiKaydedildi = false;
-        
-        // Eğer cihaz 2 saniye (100 x 20ms) boyunca aralıksız açık kalırsa,
-        // hızlı kapatma sayacını (Reset kredisini) sıfırla.
-        if (acikKalmaSayaci < 100) {
-            acikKalmaSayaci++;
-        } else {
-            hizliSayac = 0; 
-        }
     }
 
-    // ---------------- ANİMASYONLAR (Tam Optimizasyonlu) ----------------
+    // ---------------- ANIMASYONLAR ----------------
     uint8_t r = 0, g = 0, b = 0;
 
     cli();
 
     for (int i = 0; i < NUM_LEDS; i++) {
-        r = 0; g = 0; b = 0; // Her LED öncesi renkleri temizle
+        r = 0; g = 0; b = 0;
 
         if (aktifMod == 0) {
-            // 1. ANİMASYON: RGB KAYAN GÖKKUŞAĞI
-            wheel((animStep + (i << 3)) & 255, r, g, b); 
+            wheel((animStep + (i << 3)) & 255, r, g, b);
         }
         else if (aktifMod == 1) {
-            // 2. ANİMASYON: CHROME AKIŞI
             wheel((uint8_t)(animStep + i * 6), r, g, b);
         }
         else if (aktifMod == 2) {
-            // 3. ANİMASYON: YANIP SÖNEREK RENK DEĞİŞTİRME (Renkli Nefes)
             uint8_t parlaklik = (animStep < 128) ? (animStep << 1) : ((255 - animStep) << 1);
-            uint8_t rr, gg, bb;
-            wheel(nefesHue, rr, gg, bb);
+            uint8_t index = (nefesHue / 32) % 8;
+            uint8_t rr = pgm_read_byte(&nefesPalet[index][0]);
+            uint8_t gg = pgm_read_byte(&nefesPalet[index][1]);
+            uint8_t bb = pgm_read_byte(&nefesPalet[index][2]);
             r = ((uint16_t)rr * parlaklik) >> 8;
             g = ((uint16_t)gg * parlaklik) >> 8;
             b = ((uint16_t)bb * parlaklik) >> 8;
         }
-        else if (aktifMod == 3) { r = 255; } // KIRMIZI
-        else if (aktifMod == 4) { g = 255; } // YEŞİL
-        else if (aktifMod == 5) { b = 255; } // MAVİ
-        else if (aktifMod == 6) { r = 255; g = 255; b = 255; } // BEYAZ
-        // Mod 7 (Nothing/Kapalı) - İçine bir şey yazmaya gerek yok, karanlık kalır.
+        else if (aktifMod == 3) { r = 255; }
+        else if (aktifMod == 4) { g = 255; }
+        else if (aktifMod == 5) { b = 255; }
+        else if (aktifMod == 6) { r = 255; g = 255; b = 255; }
+        else if (aktifMod == 7) { r = 200; g = 0;   b = 255; }
 
         showRGB(r, g, b);
     }
@@ -133,13 +154,12 @@ void loop() {
     sei();
 
     _delay_ms(20);
+
     animStep++;
 
-    // Nefes modunun rengini her 8 karede bir yavaşça değiştir
     nefesHueSayac++;
     if (nefesHueSayac >= 8) {
         nefesHueSayac = 0;
         nefesHue++;
     }
 }
-
